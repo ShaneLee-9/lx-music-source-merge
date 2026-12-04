@@ -1,12 +1,13 @@
 /*!
  * @name         星海音乐源
- * @description  GDAPI | 聚合 | ChKSz API | 全平台支持 24bit FLAC，网易、酷狗、QQ 最高支持母带｜建议与反馈：https://yy.zddyr.top/survey.php?k=192ee708d4721bc9077f8f1738296c1b
- * @version      v3.2.18
+ * @description  GDAPI | 聚合 | ChKSz API | 全平台支持 24bit FLAC；QQ 音源部分时段不可用（会尽量维持）｜建议与反馈：https://yy1.zddyr.top/survey.php?k=192ee708d4721bc9077f8f1738296c1b
+ * @version      v3.2.22
  * @author       万去了了 / 科学大魔王
  * @homepage     https://zddyr.top/
  * @see          http://gc.kxwa.top/
- * @lastUpdate   2026-11-08
- * @update       酷我改为线上取链，最高无损；修复部分歌曲取链接失败
+ * @lastUpdate   2026-11-27
+ * @update       提高使用稳定性；若还有问题可加 QQ 群 1137764231
+ * @qqgroup      1137764231（星海音乐 & 科网技术交流群）
  * @license      仅供学习交流，请支持正版
  */
 
@@ -26,7 +27,7 @@ const CHKSZ_CONFIG = {
     enableQQ: true,
 };
 
-// 卡密（可选）：填了就能用 QQ 等「仅认证用户」音源，不填只能走基础音源
+// 卡密：预留（暂不启用）
 const LICENSE_CONFIG = {
     code: '',
 };
@@ -34,7 +35,9 @@ const LICENSE_CONFIG = {
 
 const URL_CONFIG = {
     domains: {
-        primary: 'yy.zddyr.top',
+        primary: 'yy1.zddyr.top',      // 一级：主 API
+        middle:  'zrcdy.dpdns.org',    // 二级：中间层（内部转发到主站 API）
+        backup:  'yy.zddyr.top',       // 三级：老域名兜底
         gdStudio: 'music-api.gdstudio.xyz',
         chkszNew: 'api.chksz.com'
     },
@@ -65,7 +68,39 @@ const buildUrl = (domainKey, pathKey, extraQuery = '') => {
     return url;
 };
 
-const SCRIPT_VERSION = 'v3.2.18';
+// 主域名在部分地区会被 DNS 污染/拦截：网络失败或 5xx 时自动切到备用域名重试一次。
+// 只作用于主 API 域名的请求，第三方接口（GD / ChkSz）不受影响。
+// 自有 API 域名三级回退：yy1 → zrcdy（中间层）→ yy
+// 触发条件：网络错误 / 无响应 / 5xx；第三方接口（GD / ChkSz）不参与。
+const API_HOSTS = [
+    URL_CONFIG.domains.primary,
+    URL_CONFIG.domains.middle,
+    URL_CONFIG.domains.backup,
+];
+
+/** 按 URL 当前所在级别，生成「本级 + 后面所有兜底级别」的尝试序列 */
+const fallbackChain = (url) => {
+    const idx = API_HOSTS.findIndex((h) => h && url.includes(h));
+    if (idx < 0) return [url];
+    const host = API_HOSTS[idx];
+    return API_HOSTS.slice(idx).map((h) => url.replace(host, h));
+};
+
+const requestWithFallback = (url, options, callback) => {
+    const chain = [...new Set(fallbackChain(url))].filter(Boolean);
+    if (chain.length <= 1) return request(url, options, callback);
+    const tryAt = (i) => {
+        request(chain[i], options, (err, resp) => {
+            const failed = !!err || !resp ||
+                (typeof resp.statusCode === 'number' && resp.statusCode >= 500);
+            if (!failed || i + 1 >= chain.length) return callback(err, resp);
+            tryAt(i + 1);
+        });
+    };
+    tryAt(0);
+};
+
+const SCRIPT_VERSION = 'v3.2.22';
 const SCRIPT_NAME = 'XingHaiMusicSource';
 const SOURCE_MAP = { tx: 'qq', mg: 'migu', kw: 'kw', kg: 'kg', qs: 'qs' };
 const PLATFORM_NAMES = { wy: '网易云音乐', tx: 'QQ音乐', kw: '酷我音乐', kg: '酷狗音乐', mg: '咪咕音乐', qs: '汽水音乐' };
@@ -102,7 +137,6 @@ let tokenTimestamp = 0;
 let clientHeader = '';
 let deviceId = '';
 let availablePlatforms = [];
-let backendAggBlocked = false;
 const extraCache = new Map();
 
 // -------------------- 工具函数 --------------------
@@ -193,7 +227,7 @@ function fetchServerToken() {
     if (!deviceId) deviceId = generateDeviceId();
     const url = `${buildUrl('primary', 'backend')}token.php?device_id=${encodeURIComponent(deviceId)}`;
     return new Promise((resolve) => {
-        request(url, {
+        requestWithFallback(url, {
             method: 'GET',
             timeout: 6000,
             headers: { 'User-Agent': 'lx-music', 'X-Client': clientHeader || 'LX-Music-Mobile' }
@@ -242,7 +276,7 @@ const httpFetch = async (url, options = {}, retried = false) => {
     if (code) headers['X-License'] = code;
     if (!headers['User-Agent']) headers['User-Agent'] = 'lx-music';
     const out = await new Promise((resolve, reject) => {
-        request(url, { ...options, headers }, (err, resp) => {
+        requestWithFallback(url, { ...options, headers }, (err, resp) => {
             if (err) return reject(err);
             resolve({ body: safeParseBody(resp.body), statusCode: resp.statusCode, headers: resp.headers || {} });
         });
@@ -368,11 +402,6 @@ async function getUrlFromBackend(source, musicInfo, quality) {
     const url = `${baseUrl}?${query}`;
     const resp = await httpFetch(url, { method: 'GET', timeout: 8000 });
 
-    if (resp.statusCode === 403) {
-        backendAggBlocked = true;
-        throw new Error('后端聚合接口返回403，已屏蔽');
-    }
-
     if (resp.statusCode !== 200) throw new Error(`后端接口状态${resp.statusCode}`);
 
     const data = resp.body;
@@ -436,7 +465,7 @@ async function fetchMusicUrl(source, musicInfo, quality) {
             }
         }
 
-        if (!result.url && !backendAggBlocked) {
+        if (!result.url) {
             try {
                 result = await getUrlFromBackend('wy', musicInfo, actualQuality);
             } catch (e) {
@@ -464,6 +493,12 @@ async function fetchMusicUrl(source, musicInfo, quality) {
             try {
                 result = await getUrlFromBackend(source, musicInfo, actualQuality);
             } catch (e) { lastError = `后端失败: ${e.message}`; }
+        }
+
+        if (!result.url) {
+            lastError = 'QQ 音乐音源部分时段不可用（上游接口收紧），会尽量维持；'
+                + '建议优先使用网易云 / 酷狗 / 酷我 / 咪咕'
+                + (lastError ? `｜${lastError}` : '');
         }
     }
     // --- 汽水音乐 ---
@@ -493,6 +528,16 @@ async function fetchMusicUrl(source, musicInfo, quality) {
 
 // -------------------- 更新检查 --------------------
 async function checkUpdate() {
+    // 连不上更新服务时给用户一个明确提示，避免静默失败让人误以为已是最新。
+    const manualUpdateUrl = 'https://' + URL_CONFIG.domains.primary + URL_CONFIG.paths.update;
+    const alertManual = () => {
+        try {
+            send(EVENT_NAMES.updateAlert, {
+                log: '无法连接到服务器，请手动查看更新',
+                updateUrl: manualUpdateUrl
+            });
+        } catch (_) {}
+    };
     try {
         const resp = await httpFetch(
             buildUrl('primary', 'version') + '?ver=' + encodeURIComponent(SCRIPT_VERSION),
@@ -503,8 +548,41 @@ async function checkUpdate() {
                 log: resp.body.changelog || resp.body.message || `发现新版本 ${resp.body.version || ''}`,
                 updateUrl: resp.body.update_url
             });
+        } else if (resp.statusCode !== 200) {
+            // 服务返回异常状态（5xx 等），同样视为更新服务不可用
+            alertManual();
         }
-    } catch (e) {}
+    } catch (e) {
+        // 网络层连不上（DNS / 超时 / 拿不到令牌）时提示手动查看更新
+        alertManual();
+    }
+}
+
+// -------------------- 启动连通性自检 --------------------
+// 启动时并行探测配置里的所有域名，把状态/耗时直接打到日志，方便排查 DNS 与网络问题。
+// 用裸 request（不带令牌），只测连通性；成功失败都不影响插件初始化。
+async function probeDomains() {
+    const entries = Object.keys(URL_CONFIG.domains).map((key) => [key, URL_CONFIG.domains[key]]);
+    const tasks = entries.map(([key, host]) => new Promise((resolve) => {
+        const url = `https://${host}/`;
+        const t0 = Date.now();
+        let done = false;
+        let timer = null;
+        const finish = (line) => {
+            if (done) return;
+            done = true;
+            if (timer) { try { clearTimeout(timer); } catch (e) {} }
+            try { console.log(line); } catch (e) {}
+            resolve(line);
+        };
+        try { timer = setTimeout(() => finish(`[星海连通性] ${key}(${host}): 超时(>3.5s)`), 3500); } catch (e) {}
+        request(url, { method: 'GET', timeout: 3000, headers: { 'User-Agent': 'lx-music' } }, (err, resp) => {
+            const ms = Date.now() - t0;
+            if (err) return finish(`[星海连通性] ${key}(${host}): 失败 - ${err.message || err} (${ms}ms)`);
+            finish(`[星海连通性] ${key}(${host}): HTTP ${resp && resp.statusCode} (${ms}ms)`);
+        });
+    }));
+    try { await Promise.all(tasks); } catch (e) {}
 }
 
 // -------------------- 事件处理 --------------------
@@ -532,6 +610,7 @@ on(EVENT_NAMES.request, async ({ action, source, info }) => {
     const sources = {};
     availablePlatforms.forEach(p => { sources[p] = { name: PLATFORM_NAMES[p], type: 'music', actions: ['musicUrl', 'lyric', 'pic'], qualitys: MUSIC_QUALITIES[p] }; });
     send(EVENT_NAMES.inited, { openDevMode: false, status: true, sources });
+    probeDomains();
     fetchIp();
     checkUpdate();
 })();
